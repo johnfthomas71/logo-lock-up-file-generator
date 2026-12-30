@@ -81,7 +81,93 @@ def process_logo_pro(uploaded_file, threshold: int, mode: str = "white"):
 
 def scale_to_height(img: Image.Image, h: int) -> Image.Image:
     aspect = img.width / img.height
-    return img.resize((int(h * aspect), h), Image.Resampling.LANCZOS)
+    return img.resize((max(1, int(h * aspect)), h), Image.Resampling.LANCZOS)
+
+
+def build_lockup(logos, size_adjusts, offsets, spacing: int, bg: tuple) -> Image.Image:
+    """
+    Place two or more logos side by side, left to right.
+
+    size_adjusts: pixels added to (positive) or removed from (negative) each height.
+    offsets: pixels each logo moves down (positive) or up (negative) from center.
+    """
+    PAD_PIXELS = 6
+
+    # Base height comes from the first two logos, so adding a third one
+    # never changes the size of the first two.
+    base_h = max(logo.height for logo in logos[:2])
+
+    scaled = [
+        scale_to_height(logo, max(1, base_h + adjust))
+        for logo, adjust in zip(logos, size_adjusts)
+    ]
+
+    # Center every logo in the content band, then apply its vertical offset
+    content_h = max(img.height for img in scaled)
+    ys = [
+        PAD_PIXELS + (content_h - img.height) // 2 + offset
+        for img, offset in zip(scaled, offsets)
+    ]
+
+    # Grow the canvas so a shifted logo is never clipped
+    shift = max(0, PAD_PIXELS - min(ys))
+    ys = [y + shift for y in ys]
+    canvas_h = max(y + img.height for y, img in zip(ys, scaled)) + PAD_PIXELS
+    canvas_w = sum(img.width for img in scaled) + spacing * (len(scaled) - 1)
+    canvas = Image.new("RGBA", (canvas_w, canvas_h), bg)
+
+    # Paste using alpha; background only shows where logos are transparent
+    x = 0
+    for img, y in zip(scaled, ys):
+        canvas.paste(img, (x, y), img)
+        x += img.width + spacing
+
+    return canvas
+
+
+def clean_name(name: str, fallback: str) -> str:
+    return name.strip().lower().replace(" ", "_") or fallback
+
+
+def size_slider(label: str, disabled: bool = False) -> int:
+    return st.slider(
+        f"Resize {label} logo (pixels)",
+        min_value=-150,
+        max_value=150,
+        value=0,
+        step=1,
+        disabled=disabled,
+        help="Negative values shrink the logo; positive values enlarge it.",
+    )
+
+
+def offset_slider(label: str, disabled: bool = False) -> int:
+    return st.slider(
+        f"Move {label} logo vertically (pixels)",
+        min_value=-100,
+        max_value=100,
+        value=0,
+        step=1,
+        disabled=disabled,
+        help=(
+            "Shifts the logo up (negative) or down (positive) from its centered "
+            "position. The canvas grows as needed so nothing is clipped."
+        ),
+    )
+
+
+def color_mode_radio(label: str, key: str) -> str:
+    choice = st.radio(
+        f"{label} logo color treatment",
+        ("Convert to white", "Maintain original image colors"),
+        index=0,
+        help=(
+            "Use 'Maintain original image colors' for brands that must stay in color "
+            "(for example, the Microsoft logo)."
+        ),
+        key=key,
+    )
+    return "white" if choice.startswith("Convert") else "color"
 
 
 # --- UI SETUP ---
@@ -93,44 +179,35 @@ st.write(
 
 # --- STEP 1: NAMES ---
 st.subheader("1. Company Names")
-col_n1, col_n2 = st.columns(2)
+col_n1, col_n2, col_n3 = st.columns(3)
 with col_n1:
     comp1 = st.text_input("Left Company", value="MongoDB")
 with col_n2:
-    comp2 = st.text_input("Right Company", value="", placeholder="Company Name")
+    comp2 = st.text_input("Center/Right Company", value="", placeholder="Company Name")
+with col_n3:
+    comp3 = st.text_input(
+        "Rightmost Company (optional)", value="", placeholder="Company Name"
+    )
 
 # --- STEP 2: UPLOADS ---
 st.subheader("2. Upload Logos")
-u1, u2 = st.columns(2)
+u1, u2, u3 = st.columns(3)
 with u1:
     file1 = st.file_uploader("Upload Left Logo", type=["png", "jpg", "jpeg"], key="l")
-    st.subheader("3. Left Logo Color Mode")
-    left_color_mode = st.radio(
-        "Left logo color treatment",
-        ("Convert to white", "Maintain original image colors"),
-        index=0,
-        help=(
-            "Use 'Maintain original image colors' for brands that must stay in color."
-        ),
-        key="left_color_mode",
-    )
-
+    left_mode = color_mode_radio("Left", "left_color_mode")
 with u2:
-    file2 = st.file_uploader("Upload Right Logo", type=["png", "jpg", "jpeg"], key="r")
-    st.subheader("4. Right Logo Color Mode")
-    right_color_mode = st.radio(
-        "Right logo color treatment",
-        ("Convert to white", "Maintain original image colors"),
-        index=0,
-        help=(
-            "Use 'Maintain original image colors' for brands that must stay in color "
-            "(for example, the Microsoft logo)."
-        ),
-        key="right_color_mode",
+    file2 = st.file_uploader(
+        "Upload Center/Right Logo", type=["png", "jpg", "jpeg"], key="r"
     )
+    right_mode = color_mode_radio("Center/Right", "right_color_mode")
+with u3:
+    file3 = st.file_uploader(
+        "Upload Rightmost Logo (optional)", type=["png", "jpg", "jpeg"], key="r2"
+    )
+    third_mode = color_mode_radio("Rightmost", "third_color_mode")
 
-# --- STEP 5: BACKGROUND SELECTION ---
-st.subheader("5. Background")
+# --- STEP 3: BACKGROUND SELECTION ---
+st.subheader("3. Background")
 bg_choice = st.radio(
     "Background color",
     (
@@ -156,8 +233,8 @@ else:
     canvas_bg = (0x02, 0x34, 0x30, 255)
     bg_label = "green"
 
-# --- STEP 6: FOREGROUND SENSITIVITY ---
-st.subheader("6. Extraction Sensitivity")
+# --- STEP 4: FOREGROUND SENSITIVITY ---
+st.subheader("4. Extraction Sensitivity")
 st.markdown(
     "Higher values keep fewer pixels (helps remove big white blocks); "
     "lower values keep more (helps preserve faint edges)."
@@ -183,113 +260,71 @@ show_masks = st.checkbox(
     ),
 )
 
-# --- STEP 7: LAYOUT CONTROLS ---
-st.subheader("7. Layout Controls")
-col_c1, col_c2 = st.columns(2)
-with col_c1:
-    right_shrink_px = st.slider(
-        "Shrink right logo height (pixels)",
-        min_value=0,
-        max_value=150,
-        value=0,
-        step=1,
-        help=(
-            "Use this to make the right logo visually smaller relative to the left, "
-            "in 1-pixel increments."
-        ),
-    )
-with col_c2:
-    spacing_px = st.slider(
-        "Horizontal spacing between logos (pixels)",
-        min_value=0,
-        max_value=200,
-        value=50,
-        step=1,
-        help="Adjust the gap between the left and right logos.",
-    )
-
-right_offset_px = st.slider(
-    "Move right logo vertically (pixels)",
-    min_value=-100,
-    max_value=100,
-    value=0,
+# --- STEP 5: LAYOUT CONTROLS ---
+st.subheader("5. Layout Controls")
+spacing_px = st.slider(
+    "Horizontal spacing between logos (pixels)",
+    min_value=50,
+    max_value=400,
+    value=50,
     step=1,
-    help=(
-        "Shifts the right logo up (negative) or down (positive) from its default, "
-        "vertically centered position. The canvas grows as needed so nothing is clipped."
-    ),
+    help="Adjust the gap between neighboring logos.",
 )
+
+no_third = file3 is None
+c1, c2, c3 = st.columns(3)
+with c1:
+    left_adjust = size_slider("left")
+with c2:
+    right_adjust = size_slider("center/right")
+    right_offset = offset_slider("center/right")
+with c3:
+    third_adjust = size_slider("rightmost", disabled=no_third)
+    third_offset = offset_slider("rightmost", disabled=no_third)
 
 # --- MAIN PIPELINE + FINAL PREVIEW ---
 if file1 and file2:
     try:
         with st.spinner("Processing logos and building lockup…"):
-            left_mode = (
-                "white" if left_color_mode.startswith("Convert") else "color"
+            inputs = [
+                ("Left", file1, left_mode, comp1, left_adjust, 0),
+                ("Center/Right", file2, right_mode, comp2, right_adjust, right_offset),
+            ]
+            if file3:
+                inputs.append(
+                    ("Rightmost", file3, third_mode, comp3, third_adjust, third_offset)
+                )
+
+            processed = [
+                process_logo_pro(f, fg_threshold, mode=mode)
+                for _, f, mode, _, _, _ in inputs
+            ]
+            canvas = build_lockup(
+                [logo for logo, _ in processed],
+                [item[4] for item in inputs],
+                [item[5] for item in inputs],
+                spacing_px,
+                canvas_bg,
             )
-            right_mode = (
-                "white" if right_color_mode.startswith("Convert") else "color"
-            )
-
-            logo_a, mask_a = process_logo_pro(file1, fg_threshold, mode=left_mode)
-            logo_b, mask_b = process_logo_pro(file2, fg_threshold, mode=right_mode)
-
-            # Base artwork height from processed logos
-            base_artwork_h = max(logo_a.height, logo_b.height)
-
-            # Left logo stays at full base height
-            l_scaled = scale_to_height(logo_a, base_artwork_h)
-
-            # Right logo can be shrunk by N pixels (but never below 1px)
-            r_target_h = max(1, base_artwork_h - right_shrink_px)
-            r_scaled = scale_to_height(logo_b, r_target_h)
-
-            # Default vertical positions: both logos centered within the content
-            # band, with PAD_PIXELS above and below (same as the original layout).
-            PAD_PIXELS = 6
-            content_h = max(l_scaled.height, r_scaled.height)
-            l_y = PAD_PIXELS + (content_h - l_scaled.height) // 2
-            r_y = PAD_PIXELS + (content_h - r_scaled.height) // 2
-
-            # Apply the user's vertical offset to the right logo only
-            # (negative = up, positive = down).
-            r_y += right_offset_px
-
-            # Grow the canvas so a shifted logo is never clipped. With a zero
-            # offset this reduces to content_h + 2 * PAD_PIXELS.
-            top_edge = min(l_y, r_y)
-            bottom_edge = max(l_y + l_scaled.height, r_y + r_scaled.height)
-            shift = max(0, PAD_PIXELS - top_edge)  # push everything down if needed
-            l_y += shift
-            r_y += shift
-            canvas_h = bottom_edge + shift + PAD_PIXELS
-
-            # Canvas with chosen background color and adjustable horizontal spacing
-            canvas_w = l_scaled.width + spacing_px + r_scaled.width
-            canvas = Image.new("RGBA", (canvas_w, canvas_h), canvas_bg)
-
-            # Paste logos using their alpha; background only shows where logos are transparent
-            canvas.paste(l_scaled, (0, l_y), l_scaled)
-            canvas.paste(r_scaled, (l_scaled.width + spacing_px, r_y), r_scaled)
 
         st.markdown(f"### Final Preview – {bg_label.capitalize()} background")
         st.container(border=True).image(canvas)
 
         if show_masks:
             st.subheader("Mask Debug View")
-            m1, m2 = st.columns(2)
-            with m1:
-                st.image(mask_a, caption="Left logo mask", use_column_width=True)
-            with m2:
-                st.image(mask_b, caption="Right logo mask", use_column_width=True)
+            for col, item, (_, mask) in zip(
+                st.columns(len(inputs)), inputs, processed
+            ):
+                with col:
+                    st.image(
+                        mask, caption=f"{item[0]} logo mask", use_column_width=True
+                    )
 
-        n1 = comp1.lower().replace(" ", "_")
-        n2 = comp2.lower().replace(" ", "_")
-        left_mode_suffix = "color" if left_mode == "color" else "white"
-        right_mode_suffix = "color" if right_mode == "color" else "white"
-        fname = (
-            f"{n1}_{n2}_{left_mode_suffix}_{right_mode_suffix}_{bg_label}_logo_lockup.png"
-        )
+        names = [
+            clean_name(item[3], f"company{i}") for i, item in enumerate(inputs, 1)
+        ]
+        modes = [item[2] for item in inputs]
+        fname = "_".join(names + modes + [bg_label, "logo_lockup"]) + ".png"
 
         buf = io.BytesIO()
         canvas.save(buf, format="PNG")
