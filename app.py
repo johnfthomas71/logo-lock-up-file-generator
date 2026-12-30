@@ -35,6 +35,21 @@ def process_logo_pro(uploaded_file, threshold: int, mode: str = "white"):
     # 2. Estimate background color from corners
     bg_color = estimate_bg_color(img)
 
+    # Already-transparent files: the alpha channel is the cutout. Comparing colors
+    # would treat the background as black and erase dark logos (e.g. navy).
+    if bg_color[3] < 128:
+        alpha = img.getchannel("A")
+        # Ignore nearly invisible pixels when trimming
+        bbox = alpha.point(lambda p: 255 if p > 8 else 0).getbbox()
+        if mode == "color":
+            logo = img
+        else:
+            logo = Image.new("RGBA", img.size, (255, 255, 255, 0))
+            logo.putalpha(alpha)
+        if bbox:
+            logo, alpha = logo.crop(bbox), alpha.crop(bbox)
+        return logo, alpha
+
     # 3. Difference from background color
     bg_img = Image.new("RGBA", img.size, bg_color)
     diff = ImageChops.difference(img, bg_img)
